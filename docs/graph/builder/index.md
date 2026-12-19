@@ -255,6 +255,8 @@ The [`GraphRun`][pydantic_graph.graph_builder.GraphRun] object provides:
 
 Each event is the batch of [`GraphTask`][pydantic_graph.graph_builder.GraphTask]s the run is about to start, or the [`EndMarker`][pydantic_graph.graph_builder.EndMarker] that ends it. When a join finishes while other tasks are still running, the tasks it starts arrive as their own batch.
 
+If a stream fails, `async for` and `run.next()` raise the original exception inside `graph.iter()`, even after the stream has yielded items. To redirect execution, catch the exception inside the block and call [`run.override_next()`][pydantic_graph.graph_builder.GraphRun.override_next] before advancing again.
+
 If the run ends while other tasks are still running, such as when the first of several mapped items reaches the end node, the run cancels those tasks. The code inside your `async with graph.iter()` block keeps running after the loop; only a cancellation from an enclosing scope interrupts it.
 
 ### Visualizing Graphs
