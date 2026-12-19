@@ -6,13 +6,15 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+import anyio
 import anyio.lowlevel
 import pytest
 
 from pydantic_graph import GraphBuilder, StepContext
-from pydantic_graph.graph_builder import EndMarker, GraphTask, GraphTaskRequest
+from pydantic_graph.graph_builder import EndMarker, ErrorMarker, GraphTask, GraphTaskRequest
 from pydantic_graph.id_types import NodeID
 from pydantic_graph.join import reduce_list_append
+from tests._timeouts import READINESS_WAIT_TIMEOUT
 
 
 @dataclass
@@ -639,12 +641,13 @@ async def test_iter_error_caught_without_override_re_raises_on_continue():
             await run.next()
 
 
+@pytest.mark.parametrize('error_type', [RuntimeError, anyio.BrokenResourceError, anyio.ClosedResourceError])
 @pytest.mark.parametrize('yield_first', [False, True], ids=['before-first-yield', 'after-first-yield'])
 @pytest.mark.parametrize('use_next', [False, True], ids=['async-for', 'next'])
-async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next: bool):
+async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next: bool, error_type: type[Exception]):
     """Stream errors reach the caller inside the graph context, before or after yielding."""
     g = GraphBuilder(output_type=list[int])
-    error = RuntimeError('stream node failed')
+    error = error_type('stream node failed')
 
     @g.stream()
     async def stream_fail(ctx: StepContext[None, None, None]) -> AsyncIterator[int]:
@@ -661,7 +664,10 @@ async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next
     graph = g.build()
 
     async with graph.iter() as run:
-        with pytest.raises(RuntimeError, match='stream node failed') as exc_info:
+        with (
+            anyio.fail_after(READINESS_WAIT_TIMEOUT),
+            pytest.raises(error_type, match='stream node failed') as exc_info,
+        ):
             if use_next:
                 while True:
                     await run.next()
@@ -669,6 +675,7 @@ async def test_stream_node_error_surfaces_in_context(yield_first: bool, use_next
                 async for _event in run:
                     pass
         assert exc_info.value is error
+        assert isinstance(run.next_task, ErrorMarker) and run.next_task.error is error
 
 
 async def test_stream_node_error_recoverable_via_override_next():

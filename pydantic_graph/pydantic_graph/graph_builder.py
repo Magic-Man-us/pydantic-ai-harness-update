@@ -27,6 +27,7 @@ from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
     ExitStack,
+    aclosing,
     asynccontextmanager,
     contextmanager,
 )
@@ -657,7 +658,7 @@ class GraphRun(Generic[StateT, DepsT, OutputT]):
 
 @dataclass
 class _GraphTaskAsyncIterable:
-    iterable: AsyncIterable[Sequence[GraphTask]]
+    iterable: AsyncGenerator[Sequence[GraphTask], None]
     fork_stack: ForkStack
 
 
@@ -920,33 +921,32 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
                 # Send the error through the stream instead of letting it propagate
                 # into the task group, which would transform it (e.g. into CancelledError
                 # or ExceptionGroup). This preserves the original exception for the caller.
-                try:
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, [], error=exc))
-                except (BrokenResourceError, ClosedResourceError):
-                    pass
+                await self._send_task_result(_GraphTaskResult(t_, [], error=exc))
                 return
+
+            if not isinstance(result, _GraphTaskAsyncIterable):
+                await self._send_task_result(_GraphTaskResult(t_, result))
+                return
+
             try:
-                if isinstance(result, _GraphTaskAsyncIterable):
-                    async for new_tasks in result.iterable:
-                        await self.iter_stream_sender.send(_GraphTaskResult(t_, new_tasks, False))
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, []))
-                else:
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, result))
-            except (BrokenResourceError, ClosedResourceError):
-                # Can happen when an asyncio task is cancelled mid-send: the run's
-                # cleanup closes `iter_stream_sender` in another task while this
-                # task is still in-flight on `send`. Closing the sender raises
-                # `ClosedResourceError` (closing the receiver would raise
-                # `BrokenResourceError`); both are benign here — the result/error
-                # is no longer needed because the run is being torn down.
-                pass
+                async with aclosing(result.iterable) as stream:
+                    async for new_tasks in stream:
+                        if not await self._send_task_result(_GraphTaskResult(t_, new_tasks, source_is_finished=False)):
+                            return
             except Exception as exc:
-                # Streaming errors must reach the caller through ErrorMarker too.
-                # Cancellation still propagates because it is not an Exception.
-                try:
-                    await self.iter_stream_sender.send(_GraphTaskResult(t_, [], error=exc))
-                except (BrokenResourceError, ClosedResourceError):
-                    pass
+                # Forward stream failures through ErrorMarker. Cancellation still propagates.
+                await self._send_task_result(_GraphTaskResult(t_, [], error=exc))
+            else:
+                await self._send_task_result(_GraphTaskResult(t_, []))
+
+    async def _send_task_result(self, result: _GraphTaskResult) -> bool:
+        """Return False if teardown closed the result channel during the send."""
+        try:
+            await self.iter_stream_sender.send(result)
+        except (BrokenResourceError, ClosedResourceError):
+            # Only a failed send is benign. The user's stream can raise these same errors.
+            return False
+        return True
 
     async def _run_task(
         self,
@@ -1125,7 +1125,7 @@ class _GraphIterator(Generic[StateT, DepsT, OutputT]):
         edges: list[Path],
         inputs: AsyncIterable[Any],
         fork_stack: ForkStack,
-    ) -> AsyncIterator[Sequence[GraphTask]]:
+    ) -> AsyncGenerator[Sequence[GraphTask], None]:
         thread_index = 0
         async for input_item in inputs:
             item_tasks = self._handle_path(

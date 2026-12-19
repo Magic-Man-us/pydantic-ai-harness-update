@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
 from dataclasses import dataclass, field
 
 import anyio
@@ -1476,15 +1477,18 @@ async def test_genuine_cancellation_preserves_cancelled_error():
 
 
 @pytest.mark.parametrize('close_sender', [False, True], ids=['closed-receiver', 'closed-sender'])
-async def test_stream_error_during_teardown_is_swallowed(close_sender: bool):
+@pytest.mark.parametrize('yield_item', [False, True], ids=['error', 'item'])
+async def test_stream_send_during_teardown_is_swallowed(close_sender: bool, yield_item: bool):
     """Drive the task directly to deterministically reproduce the stream-closing teardown race."""
     entered = False
 
-    async def failing_stream() -> AsyncIterator[int]:
+    async def failing_stream() -> AsyncGenerator[int, None]:
         nonlocal entered
         entered = True
+        if yield_item:
+            yield 1
+            pytest.fail('The runner kept consuming the stream after the result channel closed')
         raise ValueError('stream failed during teardown')
-        yield 0  # pragma: no cover
 
     g = GraphBuilder(input_type=AsyncIterator[int], output_type=int)
     g.add(g.edge_from(g.start_node).map().to(g.end_node))
@@ -1497,7 +1501,8 @@ async def test_stream_error_during_teardown_is_swallowed(close_sender: bool):
             if close_sender:
                 iterator.iter_stream_sender.close()
             iterator.iter_stream_receiver.close()
-            task = GraphTask(fork.id, failing_stream(), (), TaskID('task:1'))
-            await iterator._run_tracked_task(task)  # pyright: ignore[reportPrivateUsage]
+            async with aclosing(failing_stream()) as stream:
+                task = GraphTask(fork.id, stream, (), TaskID('task:1'))
+                await iterator._run_tracked_task(task)  # pyright: ignore[reportPrivateUsage]
 
     assert entered
